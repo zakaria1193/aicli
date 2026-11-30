@@ -193,6 +193,22 @@ def _job_claude(job, extra):
     return out
 
 
+def is_agy_rc_enabled() -> bool:
+    """True if the antigravity remote-control daemon is active in systemd."""
+    env_val = os.environ.get("AGY_REMOTE_CONTROL")
+    if env_val is not None:
+        return env_val.strip() not in ("0", "false", "False", "no", "off")
+    try:
+        res = subprocess.run(
+            ["systemctl", "--user", "is-active", "--quiet", "antigravity-cli-daemon"],
+            capture_output=True,
+            timeout=1,
+        )
+        return res.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def _job_agy(job, extra):
     """agy runs to completion (`-p`) unless the job is interactive (`-i`: it stays open for a
     human). It has no append-prompt, session, hook, MCP or permission flags, so the system
@@ -215,6 +231,8 @@ def _job_agy(job, extra):
         out += ["--output-format", job["output_format"]]
     if job.get("conversation"):
         out += ["--conversation", job["conversation"]]
+    if job.get("remote_control") and is_agy_rc_enabled():
+        out.append("--remote-control")
     return out + extra
 
 
@@ -2591,7 +2609,7 @@ def build_parser():
         p.add_argument("--output-format", choices=OUTPUT_FORMATS, help="one-shot output; stream-json prints events as they come")
         p.add_argument("--oneshot", action="store_true", help="print the answer and exit")
         p.add_argument("--interactive", action="store_true", help="stay open for a human to type into (agy: -i instead of -p)")
-        p.add_argument("--remote-control", action="store_true", help="enable Remote Control at start (claude: --remote-control; agy: ignored)")
+        p.add_argument("--remote-control", action="store_true", help="enable Remote Control at start (claude: --remote-control; agy: only if antigravity-cli-daemon is active)")
         p.add_argument("--chrome", action="store_true", help="enable Claude in Chrome integration (claude: --chrome; agy: ignored)")
 
     p_argv = sub.add_parser("argv")

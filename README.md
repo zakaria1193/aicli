@@ -159,7 +159,7 @@ whichever CLI the router picked, so a caller never knows or names the CLI.
 | `--conversation ID` | ignored | `--conversation ID` (an id agy printed in its stream); the system prompt is not added again |
 | `--settings F` (hooks) / `--mcp-config F` | `--settings`, `--strict-mcp-config --mcp-config` | ignored |
 | `--permission-mode dontAsk\|auto\|bypass` | `--permission-mode` (`bypass` is `bypassPermissions`) | only `bypass` (`--dangerously-skip-permissions`); agy's own otherwise |
-| `--remote-control` | `--remote-control` (Remote Control on at start) | ignored |
+| `--remote-control` | `--remote-control` (Remote Control on at start) | only when antigravity-cli-daemon is active in systemd |
 | `--chrome` | `--chrome` (enable Claude in Chrome integration) | ignored (agy has no Claude in Chrome) |
 | `--skill NAME_OR_DIR` (repeatable) / `--no-skills` | the class's skills plus these, as a per-run plugin (`--plugin-dir`) | the same skills, kept in agy's own skills folder; see [Skills](#skills) |
 

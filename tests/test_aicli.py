@@ -390,12 +390,17 @@ class JobTests(unittest.TestCase):
         result = self.argv("t-claude", "--session-id", "a", "--resume", "b", "--prompt", "x")
         self.assertEqual(result.returncode, 2)
 
-    def test_remote_control_is_claude_only_and_ignored_on_agy(self):
+    def test_remote_control_is_on_for_claude_and_depends_on_daemon_for_agy(self):
         claude = json.loads(self.argv("t-claude", "--remote-control", "--name", "n", "--prompt", "x").stdout)
         self.assertIn("--remote-control", claude)
         self.assertEqual(claude[claude.index("--name") + 1], "n")
+        # When daemon is inactive (default), agy ignores --remote-control
         agy = json.loads(self.argv("t-agy", "--remote-control", "--prompt", "x").stdout)
         self.assertNotIn("--remote-control", agy)
+        # When daemon is active or AGY_REMOTE_CONTROL=1, agy includes --remote-control
+        with unittest.mock.patch.dict(os.environ, {"AGY_REMOTE_CONTROL": "1"}):
+            agy_active = json.loads(self.argv("t-agy", "--remote-control", "--prompt", "x").stdout)
+            self.assertIn("--remote-control", agy_active)
 
     def test_without_remote_control_nothing_changes(self):
         claude = json.loads(self.argv("t-claude", "--prompt", "x").stdout)
