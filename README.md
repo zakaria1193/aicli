@@ -308,6 +308,7 @@ Every error is a JSON body in OpenAI's shape, with a status code:
 | 404 | `invalid_request_error` | Unknown path |
 | 413 | `invalid_request_error` | Prompt over 120 KiB (it is passed as one CLI argument) |
 | 502 | `upstream_error` | The CLI binary was not found, or it exited non-zero (the message holds the last 2000 characters of its stderr) |
+| 503 | `login_expired` | The CLI's login is gone; the message is the fix, e.g. ``agy login expired: run `aicli auth start agy` on the OptiPlex`` (no OAuth URL). `aicli run` ends with exit code 77 and a `AICLI_AUTH_EXPIRED <tool>: ...` line on stderr for the same case |
 | 504 | `timeout` | The run took longer than `AICLI_TIMEOUT` |
 
 ### `GET /healthz`

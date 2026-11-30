@@ -50,6 +50,14 @@ class ApiError(Exception):
         self.code = code
 
 
+def upstream_error(tool, code, stderr_text):
+    """502 for a CLI that exited non-zero; 503 `login_expired` with the one-line fix when its
+    login is gone, so every API client gets the same clear error instead of OAuth noise."""
+    if aicli.login_expired_in(tool, stderr_text):
+        return ApiError(503, aicli.login_expired_message(tool), code="login_expired")
+    return ApiError(502, f"{tool} exited {code}: {stderr_text[-2000:]}", code="upstream_error")
+
+
 def error_body(message, code="invalid_request_error"):
     return {"error": {"message": message, "type": code}}
 
@@ -164,8 +172,7 @@ def run_once(config, tool, tier, effort, prompt, timeout, usage_out=None):
         except subprocess.TimeoutExpired:
             raise ApiError(504, f"{tool} call timed out after {timeout}s", code="timeout")
     if proc.returncode != 0:
-        tail = (proc.stderr or "")[-2000:]
-        raise ApiError(502, f"{tool} exited {proc.returncode}: {tail}", code="upstream_error")
+        raise upstream_error(tool, proc.returncode, f"{proc.stderr or ''}\n{proc.stdout or ''}"[-4000:])
     if not ONCE_ARGS[tool]:
         return proc.stdout
     try:
@@ -273,8 +280,7 @@ def run_stream(config, tool, tier, effort, prompt, timeout, usage_out=None):
     if timed_out.is_set():
         raise ApiError(504, f"{tool} call timed out after {timeout}s", code="timeout")
     if proc.returncode != 0:
-        tail = "".join(stderr_chunks)[-2000:]
-        raise ApiError(502, f"{tool} exited {proc.returncode}: {tail}", code="upstream_error")
+        raise upstream_error(tool, proc.returncode, "".join(stderr_chunks)[-4000:])
 
 
 def chat_completion_object(model_id, text):

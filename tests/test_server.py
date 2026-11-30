@@ -224,6 +224,15 @@ class ErrorTests(ServerTestCase):
         self.assertEqual(status, 502)
         self.assertIn("boom", json.loads(body)["error"]["message"])
 
+    def test_expired_login_503_with_one_clear_line(self):
+        self.set_fake_env(FAKE_CLI_EXIT_CODE="1",
+                          FAKE_CLI_STDERR="Waiting for authentication (timeout 60s)...\nError: authentication timed out")
+        status, body = self.post({"model": "agy", "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(status, 503)
+        err = json.loads(body)["error"]
+        self.assertEqual(err["type"], "login_expired")
+        self.assertEqual(err["message"], "agy login expired: run `aicli auth start agy` on the OptiPlex")
+
     def test_timeout_504(self):
         self.set_fake_env(FAKE_CLI_SLEEP="2")
         srv = server.make_server(self.config, "127.0.0.1", 0, 2, timeout=0.3)

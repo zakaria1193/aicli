@@ -1222,9 +1222,21 @@ AUTH_EXPIRED_EXIT = 77
 AUTH_EXPIRED_MARKER = "AICLI_AUTH_EXPIRED"
 
 
+def login_expired_message(tool):
+    """The one human sentence for an expired login, for every aicli caller (CLI and HTTP API)."""
+    return f"{tool} login expired: run `aicli auth start {tool}` on the OptiPlex"
+
+
+def login_expired_in(tool, text):
+    """True when a failed run's output shows `tool`'s login is gone."""
+    low = (text or "").lower()
+    if tool == "agy":
+        return _agy_output_needs_auth(text)
+    return any(p in low for p in ("login expired", "please run /login", "not logged in", "oauth token has expired"))
+
+
 def _auth_expired_note(tool):
-    return (f"{AUTH_EXPIRED_MARKER} {tool}: {tool} login expired: run `aicli auth start {tool}` "
-            f"on the OptiPlex, then `aicli auth submit {tool} <code>`")
+    return f"{AUTH_EXPIRED_MARKER} {tool}: {login_expired_message(tool)}"
 
 
 def _decode_stream(val):
