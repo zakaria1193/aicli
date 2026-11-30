@@ -2107,3 +2107,15 @@ class ShippedSkillsTests(unittest.TestCase):
         with open(ROOT / "skills" / "skills.toml", "rb") as f:
             spec = tomllib.load(f)["classes"]["code-review"]
         self.assertNotEqual(spec["claude"], spec["agy"])
+
+
+class AgyAuthExpiredTest(unittest.TestCase):
+    def test_timeout_output_counts_as_an_expired_login(self):
+        raw = "Waiting for authentication (timeout 60s)...\nError: authentication timed out"
+        self.assertTrue(aicli._agy_output_needs_auth(raw))
+
+    def test_note_names_the_tool_and_the_fix(self):
+        note = aicli._auth_expired_note("agy")
+        self.assertTrue(note.startswith("AICLI_AUTH_EXPIRED agy"))
+        self.assertIn("aicli auth start agy", note)
+        self.assertNotIn("http", note)
