@@ -104,6 +104,8 @@ def _to_toml(cfg):
         lines.append(f'effort_flag = "{t["effort_flag"]}"')
         if t.get("model_sets_effort"):
             lines.append("model_sets_effort = true")
+        if "remote_control" in t:
+            lines.append(f"remote_control = {'true' if t['remote_control'] else 'false'}")
         lines.append(f"\n[{tool}.tiers]")
         for tier, model in t["tiers"].items():
             lines.append(f'{tier} = "{model}"')
@@ -390,17 +392,22 @@ class JobTests(unittest.TestCase):
         result = self.argv("t-claude", "--session-id", "a", "--resume", "b", "--prompt", "x")
         self.assertEqual(result.returncode, 2)
 
-    def test_remote_control_is_on_for_claude_and_depends_on_daemon_for_agy(self):
+    def test_remote_control_is_each_tools_own_flag(self):
         claude = json.loads(self.argv("t-claude", "--remote-control", "--name", "n", "--prompt", "x").stdout)
         self.assertIn("--remote-control", claude)
         self.assertEqual(claude[claude.index("--name") + 1], "n")
-        # When daemon is inactive (default), agy ignores --remote-control
         agy = json.loads(self.argv("t-agy", "--remote-control", "--prompt", "x").stdout)
-        self.assertNotIn("--remote-control", agy)
-        # When daemon is active or AGY_REMOTE_CONTROL=1, agy includes --remote-control
-        with unittest.mock.patch.dict(os.environ, {"AGY_REMOTE_CONTROL": "1"}):
-            agy_active = json.loads(self.argv("t-agy", "--remote-control", "--prompt", "x").stdout)
-            self.assertIn("--remote-control", agy_active)
+        self.assertIn("--remote-control", agy)
+
+    def test_remote_control_disabled_in_tool_config_suppresses_flag(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg, _ = make_config(Path(d), agy={"remote_control": False})
+            claude = json.loads(run_aicli("argv", "--class", "t-claude", "--json",
+                                          "--remote-control", "--prompt", "x", config_path=cfg).stdout)
+            self.assertIn("--remote-control", claude)
+            agy = json.loads(run_aicli("argv", "--class", "t-agy", "--json",
+                                       "--remote-control", "--prompt", "x", config_path=cfg).stdout)
+            self.assertNotIn("--remote-control", agy)
 
     def test_without_remote_control_nothing_changes(self):
         claude = json.loads(self.argv("t-claude", "--prompt", "x").stdout)
