@@ -36,7 +36,7 @@ skills_dir = "~/.gemini/config/skills"
 reauth_account = "zakaria1193@gmail.com"
 
 [agy.tiers]
-low = "gemini-3.8-flash-low"
+low = "gemini-4-carbon-low"
 default = "gemini-4-hydrogen-medium"
 deep = "gemini-4-hydrogen-high"
 

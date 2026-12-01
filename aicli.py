@@ -49,9 +49,9 @@ AVAILABLE_MODELS = {
         "gemini-4-neon-medium",
         "gemini-4-neon-high",
         "gemini-4-neon-xhigh",
-        "gemini-3.8-flash-low",
-        "gemini-3.8-flash-medium",
-        "gemini-3.8-flash-high",
+        "gemini-4-carbon-low",
+        "gemini-4-carbon-medium",
+        "gemini-4-carbon-high",
         "claude-sonnet-5-5-low",
         "claude-sonnet-5-5-medium",
         "claude-sonnet-5-5-high",
@@ -248,7 +248,7 @@ def build_argv(config, tool, tier="default", effort=None, extra=None, model=None
 
     effort_flag = cfg.get("effort_flag", "")
     if added_model and cfg.get("model_sets_effort"):
-        # agy's model names carry their effort (gemini-3.8-flash-low) and agy
+        # agy's model names carry their effort (gemini-4-carbon-low) and agy
         # refuses an --effort that disagrees, so the tier's model decides.
         effort = None
         extra = _drop_flag(extra, effort_flag)
@@ -2940,7 +2940,63 @@ def cmd_run(args, config):
         if tool == "agy":
             os.execve(argv[0], argv, _agy_env())  # never returns
         os.execv(argv[0], argv)  # never returns
-    return _run_captured(argv, tool, model, row)
+    steps = [] if args.no_fallback else _runtime_fallback_steps(config, tool, resolved_class, routes, fallback)
+    hold = _early_window(config) if steps else 0.0
+    def failed_late(why):
+        record_failure(config, "failed", args.client, resolved_class, tool, model, why)
+
+    result = _run_captured(argv, tool, model, row, hold=hold, on_fail=failed_late)
+    while isinstance(result, EarlyFailure):
+        failed_tool, failed_model, why = tool, model, result.why
+        if not steps:
+            sys.stdout.buffer.write(result.output)
+            sys.stdout.buffer.flush()
+            record_failure(config, "failed", args.client, resolved_class, failed_tool, failed_model, why)
+            return result.code
+        step = steps.pop(0)
+        record_failure(config, "fallback", args.client, resolved_class, failed_tool, failed_model, why)
+        tool = step["tool"]
+        print(f"aicli: {failed_tool} ({failed_model}) failed ({why}); retrying on fallback "
+              f"{tool} ({step.get('model') or 'tier model'})", file=sys.stderr)
+        job2, flags2, _ = run_skills(args, config, tool, resolved_class, routes, job)
+        try:
+            argv = build_argv(config, tool, tier, step.get("effort"), extra, model=step.get("model"),
+                              job=job2, skill_flags=flags2)
+        except JobError as e:
+            print(f"aicli: {e}", file=sys.stderr)
+            return 2
+        if argv is None:
+            print(f"{tool} CLI not found", file=sys.stderr)
+            return 1
+        model = _flag_value(argv, config[tool].get("model_flag", "")) or "unknown"
+        row = {**row, "tool": tool, "model": model, "fallback": step, "runtime_fallback": True}
+        trust_cwd(tool, config=config)
+        result = _run_captured(argv, tool, model, row, hold=_early_window(config) if steps else 0.0,
+                               on_fail=failed_late)
+    return result
+
+
+def _early_window(config):
+    try:
+        return float(((config or {}).get("fallback") or {}).get("early_window", EARLY_HOLD_SECONDS))
+    except (TypeError, ValueError):
+        return EARLY_HOLD_SECONDS
+
+
+def _runtime_fallback_steps(config, tool, workload_class, routes, used):
+    """The class's fallback steps to try, in order, when its run fails early: every
+    configured step on a different tool or model than the one that just ran (and not the
+    quota fallback this run already uses). `[fallback] on_failure = false` turns it off."""
+    if ((config or {}).get("fallback") or {}).get("on_failure", True) is False:
+        return []
+    out = []
+    for step in fallback_steps(config, tool=tool, workload_class=workload_class, routes=routes):
+        if used and step.get("tool") == used.get("tool") and step.get("model") == used.get("model"):
+            continue
+        if step.get("tool") not in TOOLS:
+            continue
+        out.append(step)
+    return out
 
 
 def _log_run(row, usage, estimated):
@@ -3053,9 +3109,15 @@ def trust_cwd(tool, cwd=None, config=None):
     return trust(folders)
 
 
-def _run_captured(argv, tool, model, row):
+def _run_captured(argv, tool, model, row, hold=0.0, on_fail=None):
     """Run the CLI with its stdout passed through unchanged while a copy is
-    kept, then log the token counts it reported (or an estimate)."""
+    kept, then log the token counts it reported (or an estimate).
+
+    `hold` > 0 (a runtime fallback is configured): the first output is held back for up to
+    `hold` seconds or EARLY_HOLD_BYTES. A run that fails inside that window (see
+    `_run_failed`) returns `EarlyFailure` with what it printed, unwritten, so `cmd_run` can
+    retry on the fallback step without the caller ever seeing the failed answer. Past the
+    window the held output is written and the rest streams as usual."""
     launch_lock_fd = _agy_file_lock_acquire(_AGY_LAUNCH_LOCK_TIMEOUT) if tool == "agy" else None
     proc = subprocess.Popen(argv, stdout=subprocess.PIPE, env=_agy_env() if tool == "agy" else None)
     if launch_lock_fd is not None:
@@ -3072,10 +3134,39 @@ def _run_captured(argv, tool, model, row):
         timer.start()
     old = signal.signal(signal.SIGTERM, lambda signum, frame: proc.terminate())
     kept, size = [], 0
-    try:
-        for chunk in iter(lambda: proc.stdout.read1(65536), b""):
-            sys.stdout.buffer.write(chunk)
+    held = [] if hold > 0 else None   # output not written yet (the early window)
+    started = time.monotonic()
+
+    def release():
+        nonlocal held
+        if held:
+            sys.stdout.buffer.write(b"".join(held))
             sys.stdout.buffer.flush()
+        held = None
+
+    try:
+        fd = proc.stdout.fileno()
+        while True:
+            if held is not None:
+                left = hold - (time.monotonic() - started)
+                if left <= 0:
+                    release()
+                    continue
+                import select as _select
+                ready, _, _ = _select.select([fd], [], [], left)
+                if not ready:
+                    release()   # the window is over: from here on, stream
+                    continue
+            chunk = proc.stdout.read1(65536)
+            if not chunk:
+                break
+            if held is not None:
+                held.append(chunk)
+                if sum(len(c) for c in held) >= EARLY_HOLD_BYTES:
+                    release()
+            else:
+                sys.stdout.buffer.write(chunk)
+                sys.stdout.buffer.flush()
             if size < MAX_CAPTURE:
                 kept.append(chunk)
             size += len(chunk)
@@ -3106,7 +3197,154 @@ def _run_captured(argv, tool, model, row):
     argv_chars = sum(len(a) for a in argv[1:])
     usage, estimated = run_usage_fields(tool, model, text, argv_chars, len(text))
     _log_run(row, usage, estimated)
+    why = _run_failed(code, text)
+    if held is not None:
+        # Still inside the early window when the CLI exited.
+        if why:
+            return EarlyFailure(code, b"".join(held), why)
+        release()
+    if why and on_fail is not None:
+        on_fail(why)   # failed after its output was already out: logged (and alerted) anyway
     return code
+
+
+EARLY_HOLD_SECONDS = 20.0         # `[fallback] early_window`: how long a run's first output is held
+EARLY_HOLD_BYTES = 64 * 1024
+
+
+class EarlyFailure:
+    """A run that failed inside the early window, its output not written yet."""
+    def __init__(self, code, output, why):
+        self.code, self.output, self.why = code, output, why
+
+
+def _run_failed(code, text):
+    """Why this run counts as a backend failure, or None. A non-zero exit (not ^C), or a
+    CLI that exits 0 with a JSON result saying it failed (agy prints
+    {"status": "ERROR", "error": ...} for an unknown model, a dead backend, a timeout)."""
+    if code == 130:
+        return None
+    if code != 0:
+        return f"exit {code}: {_error_line(text)}"
+    for line in reversed((text or "").strip().splitlines()[-5:]):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(obj, dict) and str(obj.get("status", "")).upper() == "ERROR":
+            return f"status ERROR: {str(obj.get('error') or '')[:300]}"
+        if isinstance(obj, dict) and obj.get("is_error") is True:
+            return f"is_error: {str(obj.get('result') or '')[:300]}"
+        break
+    return None
+
+
+def _error_line(text):
+    for line in reversed((text or "").strip().splitlines()):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+            if isinstance(obj, dict) and obj.get("error"):
+                return str(obj["error"])[:300]
+        except ValueError:
+            pass
+        return line[:300]
+    return "no output"
+
+
+# ---- failures and alerts ----------------------------------------------------
+#
+# Every backend failure and every runtime fallback is appended to a JSON-lines log. When
+# one tool/model fails (or forces a fallback) ALERT_THRESHOLD times within ALERT_WINDOW,
+# aicli runs `[alerts] command` (argv list; the message is appended as the last argument),
+# at most once per ALERT_COOLDOWN per tool/model. The command is the homelab Slack notifier
+# on the OptiPlex; it is not called through any model, so it works while every model fails.
+
+DEFAULT_FAILURES_LOG = Path("~/.local/state/aicli/failures.jsonl").expanduser()
+ALERT_THRESHOLD = 3
+ALERT_WINDOW = timedelta(minutes=30)
+ALERT_COOLDOWN = timedelta(hours=1)
+
+
+def failures_log_path():
+    return Path(os.environ.get("AICLI_FAILURES_LOG", DEFAULT_FAILURES_LOG)).expanduser()
+
+
+def record_failure(config, kind, client, workload_class, tool, model, why, now=None):
+    """Log one backend failure (`kind` "failed" or "fallback"), then alert when that
+    tool/model has failed ALERT_THRESHOLD times within ALERT_WINDOW. Never raises."""
+    now = now or datetime.now(timezone.utc)
+    path = failures_log_path()
+    entry = {"at": now.isoformat(), "kind": kind, "client": client, "class": workload_class,
+             "tool": tool, "model": model, "why": (why or "")[:400]}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry) + "\n")
+        recent = []
+        with open(path, encoding="utf-8") as f:
+            for line in f.readlines()[-500:]:
+                try:
+                    e = json.loads(line)
+                    at = datetime.fromisoformat(e["at"])
+                except (ValueError, KeyError, TypeError):
+                    continue
+                if e.get("tool") == tool and e.get("model") == model and now - at <= ALERT_WINDOW:
+                    recent.append(e)
+    except OSError:
+        return False
+    if len(recent) < ALERT_THRESHOLD:
+        return False
+    return _alert_once(config, f"{tool}/{model}", now,
+                       f"aicli: {tool} model {model} failed {len(recent)} times in "
+                       f"{int(ALERT_WINDOW.total_seconds() // 60)} min (latest: class {workload_class}, "
+                       f"client {client or '-'}): {entry['why']}. "
+                       + ("Runs are moving to the class fallback." if kind == "fallback"
+                          else "No fallback took over: those runs failed."))
+
+
+def _alert_once(config, key, now, message):
+    state_path = failures_log_path().with_name("alerts.json")
+    try:
+        state = json.loads(state_path.read_text())
+    except (OSError, ValueError):
+        state = {}
+    last = state.get(key)
+    try:
+        if last and now - datetime.fromisoformat(last) < ALERT_COOLDOWN:
+            return False
+    except ValueError:
+        pass
+    if not send_alert(config, message):
+        return False
+    state[key] = now.isoformat()
+    try:
+        tmp = state_path.with_name(f"{state_path.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(state, indent=2))
+        os.replace(tmp, state_path)
+    except OSError:
+        pass
+    return True
+
+
+def send_alert(config, message):
+    """Run the configured alert command with `message`. True when it ran and exited 0."""
+    raw = os.environ.get("AICLI_ALERT_COMMAND")
+    cmd = shlex.split(raw) if raw else list(((config or {}).get("alerts") or {}).get("command") or [])
+    if not cmd:
+        print(f"aicli: alert (no [alerts] command configured): {message}", file=sys.stderr)
+        return False
+    cmd = [os.path.expanduser(c) for c in cmd]
+    try:
+        return subprocess.run([*cmd, message], capture_output=True, timeout=30,
+                              stdin=subprocess.DEVNULL).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
 
 
 def cmd_usage(args, config):

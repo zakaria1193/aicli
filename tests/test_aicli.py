@@ -34,6 +34,7 @@ def setUpModule():
     # ...and off the real skills cache and agy's own skills folder.
     os.environ["AICLI_SKILLS_CACHE"] = str(Path(_STATE.name) / "skills")
     os.environ["AICLI_AGY_SKILLS_DIR"] = str(Path(_STATE.name) / "agy-skills")
+    os.environ["AICLI_FAILURES_LOG"] = str(Path(_STATE.name) / "failures.jsonl")
 
 
 def tearDownModule():
@@ -42,6 +43,7 @@ def tearDownModule():
     os.environ.pop("AICLI_QUOTA_CACHE", None)
     os.environ.pop("AICLI_SKILLS_CACHE", None)
     os.environ.pop("AICLI_AGY_SKILLS_DIR", None)
+    os.environ.pop("AICLI_FAILURES_LOG", None)
     _STATE.cleanup()
 
 
@@ -450,6 +452,97 @@ class RunTests(unittest.TestCase):
             argv,
             [str(FAKE_CLI / "fake-agy"), "--model", "gemini-3.8-flash-high", "-p", "hello"],
         )
+
+
+
+BROKEN_AGY = """#!/usr/bin/env python3
+import json, sys
+# agy on 2026-12-01: a removed model fails at once, exit 0, with a JSON error.
+print(json.dumps({"conversation_id": "", "status": "ERROR", "response": "",
+                  "error": "invalid model selection: model gemini-3.8-flash-low is not recognized"}))
+"""
+
+
+class RuntimeFallbackTests(unittest.TestCase):
+    """The primary backend fails (an error, a removed model): the run moves to the class's
+    fallback step, the failed answer never reaches the caller, and repeated failures alert."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self.tmp.name)
+        broken = self.d / "broken-agy"
+        broken.write_text(BROKEN_AGY)
+        broken.chmod(0o755)
+        self.config_path, cfg = make_config(self.d, agy={"bin": str(broken)})
+        cfg["classes"]["t-agy-fb"] = {"tool": "agy", "tier": "default",
+                                      "fallback": {"tool": "claude", "model": "claude-sonnet-5"}}
+        self.config_path.write_text(_to_toml(cfg))
+        self.log = self.d / "failures.jsonl"
+        self.alerts = self.d / "alerts.out"
+        notifier = self.d / "notify"
+        notifier.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$1\" >> {self.alerts}\n")
+        notifier.chmod(0o755)
+        self.env = {"AICLI_FAILURES_LOG": str(self.log), "AICLI_ALERT_COMMAND": str(notifier)}
+        self._old = {k: os.environ.get(k) for k in self.env}
+        os.environ.update(self.env)
+
+    def tearDown(self):
+        for k, v in self._old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self.tmp.cleanup()
+
+    def run_class(self, cls):
+        return run_aicli("run", "--class", cls, "--", "-p", "hello", config_path=self.config_path)
+
+    def entries(self):
+        return [json.loads(l) for l in self.log.read_text().splitlines()] if self.log.exists() else []
+
+    def test_a_failing_primary_moves_to_the_fallback(self):
+        r = self.run_class("t-agy-fb")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        argv = json.loads(r.stdout)                       # only the fallback's answer
+        self.assertEqual(argv[:3], [str(FAKE_CLI / "fake-claude"), "--model", "claude-sonnet-5"])
+        self.assertNotIn("ERROR", r.stdout)
+        self.assertIn("retrying on fallback claude", r.stderr)
+        self.assertEqual([(e["kind"], e["tool"]) for e in self.entries()], [("fallback", "agy")])
+        self.assertIn("not recognized", self.entries()[0]["why"])
+
+    def test_repeated_failures_alert_once(self):
+        for _ in range(aicli.ALERT_THRESHOLD + 1):
+            self.assertEqual(self.run_class("t-agy-fb").returncode, 0)
+        sent = self.alerts.read_text().splitlines()
+        self.assertEqual(len(sent), 1)                    # the threshold, then the cooldown
+        self.assertIn("agy model", sent[0])
+        self.assertIn("moving to the class fallback", sent[0])
+
+    def test_without_a_fallback_the_failure_passes_through_and_is_logged(self):
+        r = self.run_class("t-agy")
+        self.assertEqual(json.loads(r.stdout)["status"], "ERROR")
+        self.assertEqual([e["kind"] for e in self.entries()], ["failed"])
+
+    def test_no_fallback_flag_keeps_the_primary(self):
+        r = run_aicli("run", "--class", "t-agy-fb", "--no-fallback", "--", "-p", "hi", config_path=self.config_path)
+        self.assertEqual(json.loads(r.stdout)["status"], "ERROR")
+        self.assertNotIn("retrying", r.stderr)
+
+    def test_a_working_primary_streams_as_before(self):
+        config_path, cfg = make_config(self.d)
+        cfg["classes"]["t-agy-fb"] = {"tool": "agy", "tier": "default",
+                                      "fallback": {"tool": "claude", "model": "claude-sonnet-5"}}
+        config_path.write_text(_to_toml(cfg))
+        r = run_aicli("run", "--class", "t-agy-fb", "--", "-p", "hello", config_path=config_path)
+        self.assertEqual(json.loads(r.stdout)[0], str(FAKE_CLI / "fake-agy"))
+        self.assertEqual(self.entries(), [])
+
+    def test_run_failed(self):
+        self.assertIsNone(aicli._run_failed(0, '{"status":"SUCCESS","response":"ok"}'))
+        self.assertIn("not recognized", aicli._run_failed(0, '{"status":"ERROR","error":"model not recognized"}'))
+        self.assertIn("exit 1", aicli._run_failed(1, "boom"))
+        self.assertIsNone(aicli._run_failed(130, ""))
+        self.assertIsNone(aicli._run_failed(0, "plain text answer"))
 
 
 class TrustTests(unittest.TestCase):
@@ -996,7 +1089,7 @@ class RoutingTests(unittest.TestCase):
         with open(ROOT / "aicli.toml", "rb") as f:
             shipped = tomllib.load(f)
         agy_tiers = shipped.get("agy", {}).get("tiers", {})
-        self.assertEqual(agy_tiers.get("low"), "gemini-3.8-flash-low")
+        self.assertEqual(agy_tiers.get("low"), "gemini-4-carbon-low")   # Gemini 3.8 Flash left agy on 2026-12-01
         self.assertEqual(agy_tiers.get("default"), "gemini-4-hydrogen-medium")
         self.assertEqual(agy_tiers.get("deep"), "gemini-4-hydrogen-high")
 
