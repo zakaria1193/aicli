@@ -26,7 +26,7 @@ of who used what.
 your script ──> aicli run --client myrepo:summarize --class lightweight-task -- -p "..."
                   │
                   ├─ looks up the class in routes.json   -> agy, tier "low"
-                  ├─ builds the real argv               -> agy --model gemini-3.8-flash-low -p "..."
+                  ├─ builds the real argv               -> agy --model gemini-4-carbon-low -p "..."
                   ├─ appends one line to the usage log
                   └─ execs the unmodified CLI under your own login
 ```
@@ -177,7 +177,7 @@ five-hour or weekly bar reaches `at` percent (97 by default), `resolve`,
 `argv` and `run` use the first `[[fallback.<tool>]]` step that still has
 room. A step names a tool, the agy quota `group` that limits it, and a model
 per tier. agy meters its Claude models apart from Gemini, so the shipped
-chain is: Claude plan → Claude through agy → Gemini 3.8 through agy.
+chain is: Claude plan → Claude through agy → Gemini 4 Carbon through agy.
 
 - Keep `at` equal to the caller's own pause threshold (pjm pauses Claude steps at 97%).
   A lower `at` sends work to the fallback while the primary still has room in the caller's
@@ -200,6 +200,28 @@ chain is: Claude plan → Claude through agy → Gemini 3.8 through agy.
   that CLI's flags itself: it describes a job (below) and aicli builds it.
 - `--no-fallback` turns it off for one call. The usage log and `--meta-out`
   record every fallback with its reason.
+
+**When the primary fails, not only when it is out of quota.** A run whose class has a
+fallback step holds its first output for up to `[fallback] early_window` seconds (20)
+or 64 KB. If the CLI fails inside that window (a non-zero exit, or a JSON result with
+`"status": "ERROR"` / `"is_error": true`, as agy prints for a removed model or a dead
+backend), aicli drops that output, says so on stderr and runs the same job on the next
+fallback step, so the caller only ever sees one answer. Past the window the output
+streams as before, and a later failure is the caller's to handle.
+`[fallback] on_failure = false` turns this off; an interactive (tty) run never retries.
+(2026-12-01: agy removed Gemini 3.8 Flash and every low-tier run failed outright while
+their Claude fallback sat unused.)
+
+**Alerts.** Every failed run and every runtime fallback is appended to
+`~/.local/state/aicli/failures.jsonl` (`$AICLI_FAILURES_LOG`). When one tool/model has
+failed 3 times within 30 minutes, aicli runs `[alerts] command` (an argv list; the message
+is appended as its last argument; `$AICLI_ALERT_COMMAND` overrides it), at most once an
+hour per tool/model. Point it at something that needs no model, e.g. a Slack notifier:
+
+```toml
+[alerts]
+command = ["~/my_repos/homelab/tools/slackbot-notify.sh", "--title", "aicli backend failing", "--status", "error"]
+```
 
 ## Commands
 
