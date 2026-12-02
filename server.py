@@ -23,6 +23,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 import aicli  # noqa: E402
+from stream_events import StreamEventParser  # noqa: E402
 
 # Flags the service adds that a caller exec-ing the CLI itself never needs,
 # so they live here rather than in aicli.toml.
@@ -198,40 +199,14 @@ def run_stream(config, tool, tier, effort, prompt, timeout, usage_out=None):
     """
     argv = build_run_argv(config, tool, tier, effort, prompt, stream=True)
     fmt = STREAM_FORMAT[tool]
-    emitted = False
+    parser = StreamEventParser(fmt)
 
     def _deltas(line):
-        nonlocal emitted
-        line = line.strip()
-        if not line or not line.startswith("{"):
-            return
-        try:
-            evt = json.loads(line)
-        except ValueError:
-            return
-        if fmt == "claude":
-            if evt.get("type") == "assistant":
-                for block in (evt.get("message") or {}).get("content") or []:
-                    if block.get("type") == "text" and block.get("text"):
-                        emitted = True
-                        yield block["text"]
-            elif evt.get("type") == "result":
-                if usage_out is not None:
-                    usage_out["result"] = evt
-                if not emitted and evt.get("result"):
-                    yield evt["result"]
-        elif fmt == "agy":
-            if evt.get("event") == "step_update":
-                delta = (evt.get("step_update") or {}).get("text_delta")
-                if delta:
-                    emitted = True
-                    yield delta
-            elif evt.get("event") == "result":
-                if usage_out is not None:
-                    usage_out["result"] = evt
-                text = (evt.get("result") or {}).get("response") if not emitted else None
-                if text:
-                    yield text
+        for event in parser.feed(line):
+            if event["kind"] == "text":
+                yield event["text"]
+            elif event["kind"] == "result" and usage_out is not None:
+                usage_out["result"] = event["event"]
 
     with tempfile.TemporaryDirectory(prefix="aicli-") as scratch:
         aicli.trust_cwd(tool, scratch)

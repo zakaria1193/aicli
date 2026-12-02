@@ -40,6 +40,13 @@ For callers that want text in, text out, an optional HTTP service
 (`server.py`) puts the same backends and tiers behind an **OpenAI-compatible
 `/v1/chat/completions`** endpoint. See [HTTP API](#http-api).
 
+`stream_events.py` turns a raw `claude`/`agy` `stream-json` line into one
+tool-neutral shape (`text` delta, `hint` like "Reasoning…"/"Calling tool: X",
+or the final `result`). `server.py`'s SSE endpoint uses it to pull out text
+deltas; a chat UI driving `aicli run --output-format stream-json` directly
+can vendor this single stdlib-only file to turn the same stream into a live
+"still working" indicator instead of a dead one. See AGENTS.md.
+
 ## Backends
 
 | Backend | CLI | Status |

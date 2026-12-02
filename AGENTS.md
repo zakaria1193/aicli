@@ -21,6 +21,42 @@ Recording token usage is a mandatory feature of `aicli run`, not an option. Ever
 
 Before launching any backend, `aicli run` (and the HTTP service's scratch runs) calls `trust_cwd(tool)`: the cwd and its git root are marked trusted in that backend's own state (claude: `~/.claude.json`, override `AICLI_CLAUDE_JSON`; agy: `trustedWorkspaces` in the file named by `[agy] trust_file` in `aicli.toml`, override `AICLI_AGY_SETTINGS`). It never fails a run.
 
+## Streaming chat UIs built on `aicli run`
+
+Any web service that streams an `aicli run` call into a chat panel (SSE or
+WebSocket) must show the user that the connection is alive, not just a
+disabled send button:
+
+- Render a visibly animated "thinking" indicator (e.g. three bouncing dots)
+  the instant a message is sent, before the first real token arrives. A
+  static label with no motion looks identical to a hung connection — the
+  whole point is to make "still working" visually distinct from "stuck".
+- When the active backend streams a structured format (`agy` or `claude`
+  stream-json), surface its events as live hints next to the indicator
+  instead of one fixed string: a `tool_use`/`tool_call` step → "Calling
+  tool: `<name>`", a `thinking_delta` → "Reasoning…", a `step_update` with
+  `state: ACTIVE` and no delta yet → "Analyzing…". Fall back to a generic
+  "Generating response…" only for plain-text backends or before the first
+  such event arrives. **Use `stream_events.StreamEventParser`** (this repo,
+  `stream_events.py`) to get this classification instead of re-deriving it:
+  `parser = StreamEventParser("agy" | "claude")`, then `parser.feed(line)`
+  per raw stream-json line returns a list of `{"kind": "text", "text": ...}`
+  / `{"kind": "hint", "message": ...}` / `{"kind": "result", "event": ...}`
+  dicts. It is stdlib-only and has no dependency on the rest of aicli, so a
+  service in another repo (one that shells out to `aicli run
+  --output-format stream-json` directly, not through `server.py`) can vendor
+  the single file rather than reimplement the agy/claude event shapes. A
+  caller whose own streaming core currently swallows hints as bare
+  `keepalive` events (e.g. an `emit(event, data)` abstraction) needs to
+  forward `emit("progress", {"message": ...})` for `"hint"`-kind events
+  instead of (or alongside) the keepalive.
+- Replace the indicator with real content on the first text chunk; never
+  stack it above or below the growing reply.
+- Precedent: `ai-jobs-chloe`'s dashboard (`daemon/web/static/app.js`,
+  `createChatSocket()` + its `onProgress` handler) migrated all of its chat
+  panels from SSE to persistent WebSockets and already has this shape wired
+  up per-panel — copy that pattern rather than re-deriving it per service.
+
 ## Adding a new backend / CLI
 
 Every backend added to `aicli.toml` and `JOB_BUILDERS` must implement the same tool-neutral job abstraction so callers (such as `pjm`) stay backend-agnostic:
